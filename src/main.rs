@@ -35,6 +35,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 #[derive(Default, Clone)]
 struct Task {
     id: String,
+    kind: String,
+    result: String,
+    merged: String,
     title: String,
     status: String,
     tier: String,
@@ -70,6 +73,9 @@ fn field_key(name: &str) -> Option<&'static str> {
     Some(match name {
         "狀態" | "status" => "status",
         "難度" | "tier" => "tier",
+        "類型" | "kind" => "kind",
+        "結果" | "result" => "result",
+        "需合併" | "dependsMerged" => "merged",
         "依賴" | "depends" => "depends",
         "需要" | "needs" => "needs",
         "agent" => "agent",
@@ -95,6 +101,11 @@ fn parse_plan(text: &str) -> Plan {
     let mut in_fields = false;
     let mut current: Option<Task> = None;
     for line in text.lines() {
+        // Lines about where the project stands (baseline, scores, budgets), shown under the stages.
+        if !in_tasks && line.starts_with("> ") {
+            stages.push(line.to_string());
+            continue;
+        }
         if line.starts_with("[x] stage") || line.starts_with("[ ] stage") {
             stages.push(line.to_string());
             continue;
@@ -132,6 +143,9 @@ fn parse_plan(text: &str) -> Plan {
                         match key {
                             "status" => task.status = status_key(&value).to_string(),
                             "tier" => task.tier = value,
+                            "kind" => task.kind = value,
+                            "result" => task.result = value,
+                            "merged" => task.merged = value,
                             "depends" => task.depends = value,
                             "needs" => task.needs = value,
                             "agent" => task.agent = value,
@@ -489,7 +503,12 @@ impl App {
             if index == self.selected {
                 header = header.add_modifier(Modifier::REVERSED);
             }
-            let title = truncate(&format!("{} — {}", task.id, task.title), width.saturating_sub(22));
+            let mark_kind = match task.kind.as_str() {
+                "baseline" => " [baseline]",
+                "experiment" => " [實驗]",
+                _ => "",
+            };
+            let title = truncate(&format!("{}{} — {}", task.id, mark_kind, task.title), width.saturating_sub(22));
             lines.push((Some(index), Line::from(vec![
                 Span::styled(if open { "▾ " } else { "▸ " }, dim),
                 Span::styled(format!("{mark} "), Style::default().fg(color)),
@@ -503,8 +522,14 @@ impl App {
 
             // The branches of the tree: (label, text, colour of the text).
             let mut branches: Vec<(String, String, Style)> = Vec::new();
+            if !task.result.is_empty() {
+                branches.push(("結果".into(), task.result.clone(), Style::default().fg(Color::Cyan)));
+            }
             if !task.depends.is_empty() {
                 branches.push(("依賴".into(), task.depends.clone(), Style::default()));
+            }
+            if !task.merged.is_empty() {
+                branches.push(("需合併".into(), task.merged.clone(), Style::default()));
             }
             if !task.needs.is_empty() {
                 branches.push(("需要".into(), task.needs.clone(), Style::default()));
@@ -583,7 +608,7 @@ impl App {
             let done = stage.starts_with("[x]");
             header.push(Line::styled(
                 truncate(stage, area.width as usize),
-                Style::default().fg(if done { Color::Green } else { Color::Reset }),
+                Style::default().fg(if done { Color::Green } else if stage.starts_with("> ") { Color::Cyan } else { Color::Reset }),
             ));
         }
         frame.render_widget(Paragraph::new(header), top);
