@@ -2,14 +2,20 @@
 //!
 //! One line per task. Click a task (or select it and press Enter) to open a tree of its details: dependencies, needs,
 //! every attempt from the engine's .pi-supervisor/state.json (machine, agent, model, thinking level, time used, why it
-//! failed), the acceptance command, the note and the description. Both files are read again every two seconds; nothing
-//! is ever written.
+//! failed), the acceptance command, the note and the description. Both files are read again every two seconds.
 //!
-//! usage: plan-view <plan.md>
+//! e opens plan.md in $VISUAL/$EDITOR at the selected task. The saved edit is merged with whatever the Supervisor wrote
+//! meanwhile, checked with `pi-supervisor plan-check`, written to plan.md, and the Supervisor (the hc terminal named by
+//! --supervisor) is told to take it in with plan_read. b asks a side question (`pi-supervisor btw`): a copy of the
+//! Supervisor's conversation answers it without interrupting the run.
+//!
+//! usage: plan-view <plan.md> [--supervisor <hc terminal>]
 
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{
@@ -22,7 +28,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Terminal;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -258,6 +264,51 @@ struct App {
     list_area: Rect,
     loaded: Instant,
     missing: bool,
+    // The Supervisor's hc terminal, told about a hand edit of plan.md.
+    supervisor: Option<String>,
+    // A side question being typed, when Some.
+    asking: Option<String>,
+    // Side questions and their answers (None while waiting), the panel's visibility and its scroll from the bottom.
+    btw: Vec<(String, Option<String>)>,
+    btw_open: bool,
+    btw_scroll: usize,
+    answers: (mpsc::Sender<(usize, String)>, mpsc::Receiver<(usize, String)>),
+    // A line shown in place of the key help for a while: the outcome of an edit.
+    message: Option<(String, Color, Instant)>,
+}
+
+const NUDGE: &str = "I edited plan.md by hand. Call plan_read to take in the new plan, then carry on from it: dispatch ready tasks and collect running workers.";
+
+fn run_text(command: &mut Command) -> Result<String, String> {
+    match command.output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { err })
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+// Opens a file in the user's editor, at a line when the editor is one known to take +N.
+fn open_editor(path: &Path, line: Option<usize>) -> io::Result<()> {
+    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+    let program = editor.split_whitespace().next().unwrap_or("vi");
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let mut args = Vec::new();
+    if let Some(line) = line {
+        if ["vi", "vim", "nvim", "nano", "hx", "emacs", "micro", "kak"].contains(&name) {
+            args.push(format!("+{line}"));
+        }
+    }
+    args.push(path.display().to_string());
+    Command::new("sh").arg("-c").arg(format!("{editor} \"$@\"")).arg("sh").args(args).status()?;
+    Ok(())
+}
+
+// The parts of a task the engine takes from a hand edit.
+fn editable(task: &Task) -> (&str, &str, &str, &str, &str, &str, &str) {
+    (&task.title, &task.depends, &task.needs, &task.agent, &task.tier, &task.verify, &task.description)
 }
 
 impl App {
@@ -272,6 +323,150 @@ impl App {
         self.attempts = read_attempts(&self.state_path);
         self.selected = self.selected.min(self.plan.tasks.len().saturating_sub(1));
         self.loaded = Instant::now();
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.plan_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn say(&mut self, text: impl Into<String>, color: Color) {
+        self.message = Some((text.into(), color, Instant::now()));
+    }
+
+    // Edits plan.md through a draft kept in .pi-supervisor/, so an edit that cannot be applied yet is not lost.
+    fn edit_plan(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+        let dir = self.repo().join(".pi-supervisor");
+        std::fs::create_dir_all(&dir)?;
+        let draft = dir.join("plan.draft.md");
+        let base_path = dir.join("plan.draft.base.md");
+        if !draft.exists() || !base_path.exists() {
+            let current = std::fs::read_to_string(&self.plan_path).unwrap_or_default();
+            std::fs::write(&base_path, &current)?;
+            std::fs::write(&draft, &current)?;
+        }
+        let line = self.plan.tasks.get(self.selected).and_then(|task| {
+            let heading = format!("### {} ", task.id);
+            std::fs::read_to_string(&draft).ok()?.lines().position(|l| l.starts_with(&heading)).map(|n| n + 1)
+        });
+
+        disable_raw_mode()?;
+        execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
+        terminal.show_cursor()?;
+        let opened = open_editor(&draft, line);
+        enable_raw_mode()?;
+        execute!(terminal.backend_mut(), EnterAlternateScreen, EnableMouseCapture)?;
+        terminal.clear()?;
+        if let Err(error) = opened {
+            self.say(format!("無法開啟編輯器：{error}"), Color::Red);
+            return Ok(());
+        }
+
+        let base = std::fs::read_to_string(&base_path)?;
+        let edited = std::fs::read_to_string(&draft)?;
+        if edited == base {
+            let _ = std::fs::remove_file(&draft);
+            let _ = std::fs::remove_file(&base_path);
+            self.say("沒有變更", Color::DarkGray);
+            return Ok(());
+        }
+        // The Supervisor keeps writing plan.md (statuses, notes); merge its changes since the draft was made.
+        let current = std::fs::read_to_string(&self.plan_path).unwrap_or_default();
+        let merged = if current == base {
+            edited
+        } else {
+            let out = Command::new("git")
+                .args(["merge-file", "-p", "-L", "你的修改", "-L", "編輯前", "-L", "Supervisor 的更新"])
+                .arg(&draft).arg(&base_path).arg(&self.plan_path)
+                .output()?;
+            let merged = String::from_utf8_lossy(&out.stdout).to_string();
+            std::fs::write(&draft, &merged)?;
+            std::fs::write(&base_path, &current)?;
+            match out.status.code() {
+                Some(0) => merged,
+                Some(n) if (1..=127).contains(&n) => {
+                    self.say(format!("你編輯時 Supervisor 也改了 plan.md，有 {n} 處衝突；按 e 解決後存檔"), Color::Red);
+                    return Ok(());
+                }
+                _ => {
+                    self.say(format!("合併失敗：{}；按 e 再試", String::from_utf8_lossy(&out.stderr).trim()), Color::Red);
+                    return Ok(());
+                }
+            }
+        };
+        if let Err(error) = run_text(Command::new("pi-supervisor").arg("plan-check").arg(&draft)) {
+            self.say(format!("plan.md 讀不懂，未套用：{} · 按 e 修正", error.trim_start_matches("pi-supervisor: ")), Color::Red);
+            return Ok(());
+        }
+        // Finished and running tasks stay as they are, whatever the edit says.
+        let before = parse_plan(&current);
+        let after = parse_plan(&merged);
+        let frozen: Vec<String> = before.tasks.iter()
+            .filter(|old| matches!(old.status.as_str(), "done" | "running"))
+            .filter(|old| after.tasks.iter().find(|new| new.id == old.id).map_or(true, |new| editable(new) != editable(old)))
+            .map(|old| old.id.clone())
+            .collect();
+        if std::fs::read_to_string(&self.plan_path).unwrap_or_default() != current {
+            self.say("plan.md 剛被 Supervisor 更新；按 e 後直接存檔再套用一次", Color::Yellow);
+            return Ok(());
+        }
+        let staged = self.plan_path.with_extension("md.plan-view");
+        std::fs::write(&staged, &merged)?;
+        std::fs::rename(&staged, &self.plan_path)?;
+        let _ = std::fs::remove_file(&draft);
+        let _ = std::fs::remove_file(&base_path);
+        self.reload();
+
+        let mut text = match &self.supervisor {
+            Some(name) => match run_text(Command::new("hc").arg("send").arg(name).arg(NUDGE)) {
+                Ok(_) => "已套用 plan.md，並請 Supervisor 以 plan_read 接手".to_string(),
+                Err(error) => format!("已套用 plan.md，但通知 Supervisor 失敗：{error}"),
+            },
+            None => "已套用 plan.md；Supervisor 下次呼叫工具時會讀到".to_string(),
+        };
+        let mut color = Color::Green;
+        if !frozen.is_empty() {
+            text.push_str(&format!(" · {} 已完成或執行中，對它們的修改不會生效", frozen.join("、")));
+            color = Color::Yellow;
+        }
+        self.say(text, color);
+        Ok(())
+    }
+
+    fn ask(&mut self, question: String) {
+        let index = self.btw.len();
+        self.btw.push((question.clone(), None));
+        self.btw_open = true;
+        self.btw_scroll = 0;
+        let sender = self.answers.0.clone();
+        let repo = self.repo();
+        std::thread::spawn(move || {
+            let answer = match run_text(Command::new("pi-supervisor").arg("btw").arg(&question).current_dir(repo)) {
+                Ok(text) if text.is_empty() => "（沒有回答）".to_string(),
+                Ok(text) => text,
+                Err(error) => format!("（失敗）{error}"),
+            };
+            let _ = sender.send((index, answer));
+        });
+    }
+
+    fn btw_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        for (question, answer) in &self.btw {
+            for (k, piece) in wrap(question, width.saturating_sub(2)).into_iter().enumerate() {
+                let mark = if k == 0 { "❯ " } else { "  " };
+                lines.push(Line::styled(format!("{mark}{piece}"), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+            }
+            match answer {
+                None => lines.push(Line::styled("  思考中…", Style::default().fg(Color::DarkGray))),
+                Some(text) => {
+                    for piece in wrap(text, width.saturating_sub(2)) {
+                        lines.push(Line::raw(format!("  {piece}")));
+                    }
+                }
+            }
+            lines.push(Line::raw(""));
+        }
+        lines
     }
 
     fn toggle(&mut self, index: usize) {
@@ -393,6 +588,23 @@ impl App {
         }
         frame.render_widget(Paragraph::new(header), top);
 
+        let list = if self.btw_open && !self.btw.is_empty() {
+            let [list, panel] = Layout::vertical([Constraint::Min(3), Constraint::Percentage(45)]).areas(list);
+            let block = Block::default()
+                .borders(Borders::TOP)
+                .title(" btw · b 再問 · PgUp/PgDn 捲動 · x 清除 · Esc 收起 ")
+                .border_style(Style::default().fg(Color::DarkGray));
+            let inner = block.inner(panel);
+            let lines = self.btw_lines(inner.width as usize);
+            let height = inner.height as usize;
+            self.btw_scroll = self.btw_scroll.min(lines.len().saturating_sub(height));
+            let end = lines.len() - self.btw_scroll;
+            let shown: Vec<Line> = lines[end.saturating_sub(height)..end].to_vec();
+            frame.render_widget(Paragraph::new(shown).block(block), panel);
+            list
+        } else {
+            list
+        };
         let tagged = self.task_lines(list.width as usize);
         // Bring the selected task's header line on screen after a keyboard move; the mouse wheel scrolls freely.
         if !std::mem::take(&mut self.follow) {
@@ -410,13 +622,21 @@ impl App {
         let lines: Vec<Line> = tagged.into_iter().skip(self.scroll).map(|(_, line)| line).collect();
         frame.render_widget(Paragraph::new(lines), list);
 
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                "點任務展開/收合 · ↑↓ 選擇 · Enter 切換 · a 全展開 · c 全收合 · 滾輪捲動 · q 離開",
+        let bottom = if let Some(input) = &self.asking {
+            Line::from(vec![
+                Span::styled("btw> ", Style::default().fg(Color::Cyan)),
+                Span::raw(format!("{input}█")),
+                Span::styled("  Enter 送出 · Esc 取消", Style::default().fg(Color::DarkGray)),
+            ])
+        } else if let Some((text, color, _)) = self.message.as_ref().filter(|(_, _, at)| at.elapsed() < Duration::from_secs(12)) {
+            Line::styled(truncate(text, help.width as usize), Style::default().fg(*color))
+        } else {
+            Line::styled(
+                "點任務展開/收合 · ↑↓ 選擇 · Enter 切換 · a/c 全展開/收合 · e 編輯 plan.md · b 問 Supervisor · q 離開",
                 Style::default().fg(Color::DarkGray),
-            )),
-            help,
-        );
+            )
+        };
+        frame.render_widget(Paragraph::new(bottom), help);
     }
 }
 
@@ -432,8 +652,18 @@ fn chrono_like_now() -> String {
 }
 
 fn main() -> io::Result<()> {
-    let Some(plan_path) = std::env::args().nth(1).map(PathBuf::from) else {
-        eprintln!("usage: plan-view <plan.md>");
+    let mut args = std::env::args().skip(1);
+    let mut plan_path = None;
+    let mut supervisor = None;
+    while let Some(arg) = args.next() {
+        if arg == "--supervisor" {
+            supervisor = args.next();
+        } else {
+            plan_path = Some(PathBuf::from(arg));
+        }
+    }
+    let Some(plan_path) = plan_path else {
+        eprintln!("usage: plan-view <plan.md> [--supervisor <hc terminal>]");
         std::process::exit(2);
     };
     let state_path = plan_path.parent().unwrap_or(Path::new(".")).join(".pi-supervisor").join("state.json");
@@ -450,6 +680,13 @@ fn main() -> io::Result<()> {
         list_area: Rect::default(),
         loaded: Instant::now(),
         missing: true,
+        supervisor,
+        asking: None,
+        btw: Vec::new(),
+        btw_open: false,
+        btw_scroll: 0,
+        answers: mpsc::channel(),
+        message: None,
     };
     app.reload();
 
@@ -469,9 +706,44 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
         terminal.draw(|frame| app.draw(frame))?;
         if event::poll(Duration::from_millis(250))? {
             match event::read()? {
+                // Typing a side question: every key goes to it.
+                Event::Key(key) if key.kind == KeyEventKind::Press && app.asking.is_some() => match key.code {
+                    KeyCode::Esc => app.asking = None,
+                    KeyCode::Enter => {
+                        let question = app.asking.take().unwrap_or_default().trim().to_string();
+                        if !question.is_empty() {
+                            app.ask(question);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        app.asking.as_mut().map(String::pop);
+                    }
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => app.asking = None,
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.asking.as_mut().map(|input| input.push(ch));
+                    }
+                    _ => {}
+                },
+                Event::Paste(text) if app.asking.is_some() => {
+                    app.asking.as_mut().map(|input| input.push_str(&text.replace(['\n', '\r'], " ")));
+                }
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Esc if app.btw_open => app.btw_open = false,
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                    KeyCode::Char('e') => app.edit_plan(terminal)?,
+                    KeyCode::Char('b') => app.asking = Some(String::new()),
+                    // Answers find their question by position, so nothing is cleared while one is still awaited.
+                    KeyCode::Char('x') if app.btw_open => {
+                        if app.btw.iter().all(|(_, answer)| answer.is_some()) {
+                            app.btw.clear();
+                            app.btw_open = false;
+                        } else {
+                            app.say("還有問題在等回答，稍後再清除", Color::Yellow);
+                        }
+                    }
+                    KeyCode::PageUp => app.btw_scroll += 5,
+                    KeyCode::PageDown => app.btw_scroll = app.btw_scroll.saturating_sub(5),
                     KeyCode::Up | KeyCode::Char('k') => {
                         app.selected = app.selected.saturating_sub(1);
                         app.follow = true;
@@ -501,6 +773,13 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
                 },
                 _ => {}
             }
+        }
+        while let Ok((index, answer)) = app.answers.1.try_recv() {
+            if let Some(entry) = app.btw.get_mut(index) {
+                entry.1 = Some(answer);
+            }
+            app.btw_open = true;
+            app.btw_scroll = 0;
         }
         if app.loaded.elapsed() >= Duration::from_secs(2) {
             app.reload();
