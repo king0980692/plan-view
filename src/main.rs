@@ -374,12 +374,12 @@ fn last_event(path: &Path) -> Option<String> {
     let number_at = || if number == 0 { at() } else { format!("{}attempt {number} ", at()) };
     Some(match text_of("type").as_str() {
         "dispatched" => format!("{}dispatched to {machine}", number_at()),
-        "settled" => match text_of("outcome").as_str() {
-            "done" => format!("{}done on {machine}", number_at()),
-            outcome => {
-                let reason = first_line(text_of("reason"));
-                format!("{}{outcome} on {machine}{}", number_at(), if reason.is_empty() { String::new() } else { format!(": {reason}") })
-            }
+        "settled" => {
+            let outcome = text_of("outcome");
+            let location = if machine.is_empty() { String::new() } else { format!(" on {machine}") };
+            let reason = first_line(text_of("reason"));
+            let detail = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+            format!("{}{outcome}{location}{detail}", number_at())
         },
         "scored" => match entry.get("score").and_then(|v| v.as_f64()) {
             Some(score) => format!("{}scored {score}", at()),
@@ -974,7 +974,11 @@ impl App {
         }
         if let Some(score) = score {
             let label = self.runtime.metric.clone().unwrap_or_else(|| "Score".into());
-            lines.push(metric(&label, truncate(&score, width.saturating_sub(20)), None, String::new(), false));
+            let label_width = width.saturating_sub(score.width() + 2).min(label.width().max(7));
+            lines.push(row(vec![
+                Span::styled(format!(" {}", pad(&label, label_width)), Style::default().fg(t.muted)),
+                Span::styled(format!(" {score}"), Style::default().fg(t.fg).add_modifier(Modifier::BOLD)),
+            ], width, None));
         }
         lines.push(self.counts_line(width));
         // Anything else the engine wrote about where the project stands (regression, unmerged experiments).
@@ -1257,7 +1261,7 @@ impl App {
             Phase::Done => {
                 let mut parts = Vec::new();
                 if !task.result.is_empty() {
-                    parts.push(format!("Score {}", task.result));
+                    parts.push(format!("Result {}", task.result));
                 }
                 if let Some(attempt) = last {
                     parts.push(attempt.machine.clone());
@@ -1916,7 +1920,7 @@ mod tests {
         // T1 is done and collapsed: one muted summary line, no attempt history.
         let t1 = text.lines().position(|line| line.contains("T1")).expect("T1 row");
         let t1_next = text.lines().nth(t1 + 1).unwrap_or("");
-        assert!(t1_next.contains("Score 0.812"), "{t1_next}");
+        assert!(t1_next.contains("Result 0.812"), "{t1_next}");
         assert!(!text.contains("A1  leon") || !t1_next.contains("ATTEMPTS"));
     }
 
@@ -2050,6 +2054,13 @@ mod tests {
     }
 
     #[test]
+    fn long_metric_name_stays_legible() {
+        let mut app = fixture();
+        app.runtime.metric = Some("validation_log_loss".into());
+        assert!(rendered(&mut app, 80, 30).contains("validation_log_loss 0.812 → 0.834"));
+    }
+
+    #[test]
     fn event_line_comes_from_the_journal() {
         let entry = serde_json::json!({ "type": "settled", "taskId": "T2", "number": 1, "machine": "leon", "outcome": "failed", "reason": "2 tests failing" });
         let dir = std::env::temp_dir().join("plan-view-event-test");
@@ -2057,6 +2068,10 @@ mod tests {
         let path = dir.join("journal.jsonl");
         std::fs::write(&path, format!("{}\n{}\n", serde_json::json!({"type": "resumed"}), entry)).unwrap();
         assert_eq!(last_event(&path).unwrap(), "T2 attempt 1 failed on leon: 2 tests failing");
+        let mut entry = entry;
+        entry.as_object_mut().unwrap().remove("machine");
+        std::fs::write(&path, format!("{entry}\n")).unwrap();
+        assert_eq!(last_event(&path).unwrap(), "T2 attempt 1 failed: 2 tests failing");
         let unknown = dir.join("missing.jsonl");
         assert_eq!(last_event(&unknown), None);
     }
