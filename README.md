@@ -2,28 +2,54 @@
 
 即時檢視 pi-supervisor（`~/goal-driven-agent`） 一次執行的 `plan.md`。這是一個終端機介面（TUI），用 Rust、ratatui 和 crossterm 寫成。
 
-- 每個任務一行，顯示狀態、難度和標題。每 2 秒重讀一次檔案。
-- 點一下任務，或選取後按 Enter，會展開一棵樹，列出它的依賴、每次嘗試用了哪台機器、哪個 agent 和模型、花了多久、為什麼失敗，以及驗收指令、備註和描述。
+- 最上面是整體執行狀況：計畫狀態、完成幾個任務、Worker 時間預算、分數，以及各狀態各幾個任務，佔 6 行。
+- 接著照 stage 分段，每段有自己的完成數（`STAGE 02 ─── ▶ 0/4`）；stage 是照依賴深度分出來的，所以數字永遠和下面的任務一致。
+- 每個任務一行：狀態符號、ID、標題、右邊狀態。執行中的任務預設展開，占最高視覺優先度（左邊一條琥珀色軌道）；已完成的任務收成一行。
+- 展開後由上而下是：目前執行（機器、模型、思考強度、時間）、嘗試時間軸（每次誰跑、多久、為什麼失敗）、依賴、驗收指令、任務描述。
+- 每 2 秒重讀一次檔案；重讀不會弄掉你的選取和展開狀態（用任務 ID 記，不是行號）。
+- 最下面一行是引擎 journal 的最後一件事，例如誰被派到哪台機器、誰驗收失敗。
 - 按 `e` 可以改 `plan.md`，改完會通知 Supervisor 接手新計畫。
 - 按 `b` 可以問 Supervisor 旁支問題，不會打斷它正在做的事。
 
 ```
-17:19:42  /Users/leon/runs/shop-01/plan.md
-[x] stage-1: T1 建立專案骨架
-[ ] stage-2: T2、T3（1/2 完成）
-> baseline 0.812 · 最佳 0.834 · Worker 時間 74/480 分
+ SUPERVISOR / pv-demo                                                                     ● RUNNING
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Tasks   1/6  [██░░░░░░░░] 17%
+ Budget  153/480m  [███░░░░░░░] 32%
+ score   0.812 → 0.834  (+2.71%)
+ ✓ 1 done   ▶ 1 running   ↻ 1 retrying   ✕ 1 failed   ○ 1 ready   ⊘ 1 blocked
+ STAGE 01 ─────────────────────────────────────────────────────────────────────────────────── ✓ 1/1
+  ✓ T1  建立專案骨架 [baseline]                                                                DONE
+    └─ Score 0.812（已合併） · leon · 30m
 
-▸ ✓ medium   完成    T1 — 建立專案骨架
-▾ ▶ tough    執行中  T2 [實驗] — 換成梯度提升模型
-  ├─ 依賴: T1
-  ├─ 嘗試 a1: ✗ leon · claude claude-opus-5-5 high · medium · 31/60 分
-  │           verify failed: 2 tests failing
-  ├─ 嘗試 a2: ▶ gx10 · claude claude-opus-5-5 max · tough · 12/120 分
-  ├─ 驗收: npm test
-  └─ 描述: ...
-▸ · light    待辦    T3 — 補 README
-點任務展開/收合 · ↑↓ 選擇 · Enter 切換 · a/c 全展開/收合 · e 編輯 plan.md · b 問 Supervisor · q 離開
+ STAGE 02 ─────────────────────────────────────────────────────────────────────────────────── ▶ 0/4
+▌ ▶ T2  換成梯度提升模型 [實驗]                                                             RUNNING
+▌   gx10 · claude-opus-5-5 / max · Attempt 2
+▌   Time      21/120m
+▌   ATTEMPTS
+▌   ├─ ✕ A1  leon · claude-opus-5-5 / high · 31/60m                                          FAILED
+▌   │  verify failed: 2 tests failing
+▌   │  npm test exited 1
+▌   │
+▌   └─ ▶ A2  gx10 · claude-opus-5-5 / max · 21/120m                                         RUNNING
+▌   DEPENDENCIES
+▌   ✓ T1
+▌   VERIFY
+▌   npm test
+▌   OBJECTIVE
+▌   把現有的線性模型換成 LightGBM，特徵工程沿用舊的管線，跑三次取平均，確認分數穩定高於 baseline。
+  ○ T3  補 README                                                                             READY
+  ↻ T5  特徵快取 [重構]                                                                    RETRYING
+    └─ worker ended its turn with nothing committed
+  ✕ T6  舊管線清理                                                                           FAILED
+    └─ verify failed: 2 tests failing
+
+ STAGE 03 ─────────────────────────────────────────────────────────────────────────────────── ○ 0/1
+  ⊘ T4  整合測試                                                                            BLOCKED
+    └─ Waiting for T2, T3
 ```
+
+選取（鍵盤）和執行狀態（runtime）是兩件事，畫法也不同：選取是整行藍灰色背景（橫跨整個寬度），執行中是琥珀色符號、狀態字和左側軌道；兩個同時成立時，背景歸選取、琥珀色照樣留著。
 
 只是看的話，plan-view 只讀檔案，不會改動任何執行中的東西。只有按 `e` 存檔時才會寫入 `plan.md`。
 
@@ -70,7 +96,9 @@ plan-view ~/my-project/plan.md --supervisor my-project-supervisor   # 在另一�
 | 滑鼠滾輪 | 捲動任務清單 |
 | `↑` `↓`、`k` `j` | 選擇任務 |
 | `Enter`、空白鍵 | 展開或收合選取的任務 |
+| `g` | 跳到執行中的任務（有多個時每次跳下一個） |
 | `a` / `c` | 全部展開 / 全部收合 |
+| `?` | 顯示按鍵說明 |
 | `e` | 用編輯器修改 `plan.md`，游標會停在選取的任務 |
 | `b` | 問 Supervisor 一個問題 |
 | `PgUp` / `PgDn` | 捲動問答面板 |
@@ -80,10 +108,13 @@ plan-view ~/my-project/plan.md --supervisor my-project-supervisor   # 在另一�
 
 ## 讀哪些檔案
 
-plan-view 只讀兩個檔案，都是 pi-supervisor 的引擎寫的：
+plan-view 只讀三個檔案，都是 pi-supervisor 的引擎寫的，都放在 `plan.md` 所在的目錄：
 
-- **`plan.md`**：計畫本身，用來畫任務清單和上方的 stage 進度。
-- **`.pi-supervisor/state.json`**：跟 `plan.md` 放在同一個目錄下。plan-view 只取其中的 `attempts`，也就是每次嘗試的機器、agent、模型、思考強度、時限、開始和結束時間、結果和原因。這個檔案不存在時，任務的樹狀內容裡就不會有「嘗試」這一項。
+- **`plan.md`**：任務清單（標題、狀態、依賴、驗收、描述），以及 `> …` 那幾行裡的分數和預算。
+- **`.pi-supervisor/state.json`**：`attempts`（每次嘗試的機器、agent、模型、思考強度、時限、開始與結束時間、離線時間、結果和原因）、`tasks` 的 `attemptsUsed`、`counters.dispatches`、`baseline` / `best` / `head` 的分數，以及 `objective.metric`。沒有這個檔案時，就不會有嘗試、分數和預算。
+- **`.pi-supervisor/journal.jsonl`**：只讀最後一行，畫最下面的 `Last event`。沒有這個檔案時那一行是空的。
+
+執行時間照引擎的算法算：`endedAt - startedAt` 再扣掉機器失聯的時間（`offlineMs`、`offlineSince`），所以和預算那行、引擎自己報的數字一致。時間戳記壞掉（沒有開始時間、開始時間在未來、結束早於開始）時顯示 `--`，不會自己編一個數字；真的超時就照實顯示 `125/120m` 並標 `! OVER BUDGET`，不會壓回去。
 
 ### 看得懂的 plan.md 格式
 
@@ -118,7 +149,7 @@ plan.md 的格式由引擎的 `renderPlan` 決定（`goal-driven-agent/src/plan.
 任務描述（欄位之後的文字）……
 ```
 
-- `[x] stage…`、`[ ] stage…` 和 `> …` 這些行會顯示在畫面上方。
+- `[x] stage…`、`[ ] stage…` 這些 checklist 行**不採用**：stage 由 plan-view 照依賴深度自己分（和引擎的 `stagesOf` 一樣），所以 stage 的完成數不會和任務狀態打架。`> …` 的行則用來取分數、Worker 時間預算，其餘（例如回歸、未合併的實驗）用暗色顯示在上方。
 - `## 任務`（或 `## Tasks`）底下的每個 `### <ID> — <標題>` 就是一個任務。
 - 其他段落，例如目標、規格、指標，plan-view 不會顯示。
 
@@ -172,11 +203,18 @@ cargo build --release && ./target/release/plan-view /path/to/plan.md
 | 部分 | 函式 |
 |---|---|
 | 解析 plan.md | `parse_plan` |
-| 讀 state.json 的嘗試紀錄 | `read_attempts` |
-| 畫面 | `App::draw`、`App::task_lines` |
+| 讀 state.json | `parse_state`（測試用 `fixture` 的 JSON） |
+| 讀 journal 最後一件事 | `last_event` |
+| stage 分組（照依賴深度） | `stages_of` |
+| 任務狀態（完成／執行中／重試／失敗／待辦／等依賴） | `App::phase`、`Phase` |
+| 時間與預算 | `elapsed_minutes`、`time_text` |
+| 顏色 | `Theme`（`COLORTERM`/`TERM` 沒有 truecolor 就退回基本色） |
+| 畫面 | `App::draw_at`、`App::header_lines`、`App::task_lines`、`App::detail_rows` |
 | 編輯流程 | `App::edit_plan` |
 | 問答 | `App::ask` |
 | 事件迴圈 | `run` |
+
+`cargo test` 跑的是 renderer 的迴歸測試：stage 分組與完成數、時間的四種壞時間戳與超時不壓縮、CJK 寬度與換行、狀態判斷（重試不等於失敗）、60/80/100/120 欄都不溢出、以及選取背景橫跨整行但不蓋掉執行狀態的顏色。
 
 plan.md 的格式以 pi-supervisor 的 `src/plan.mjs`（`renderPlan`、`parsePlan`）為準。那邊新增或改名欄位時，要同步改這裡的 `field_key` 和 `status_key`。
 
