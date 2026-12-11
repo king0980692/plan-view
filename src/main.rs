@@ -77,9 +77,30 @@ struct Plan {
     tasks: Vec<Task>,
 }
 
+// A measured experiment as the engine registered it (state.json "candidates"): its result stands whether or not it was
+// promoted to the integration branch.
+#[derive(Default, Clone)]
+struct Candidate {
+    id: String,
+    parent: String,
+    score: Option<f64>,
+    gain: Option<f64>,
+    evaluation: String,
+    promotion: String,
+    reason: String,
+    machine: String,
+    agent: String,
+    model: String,
+    replaced_by: String,
+}
+
 // What the engine's state.json says about the run, beyond the task list plan.md carries.
 #[derive(Default, Clone)]
 struct Runtime {
+    candidates: Vec<Candidate>,
+    // The task whose result the integration branch holds, and its score.
+    incumbent: Option<String>,
+    head: Option<f64>,
     attempts: Vec<(String, Attempt)>,
     task_attempts: HashMap<String, u64>,
     dispatches: Option<u64>,
@@ -302,6 +323,24 @@ fn parse_state(text: &str, overview: &[String]) -> Runtime {
                 .and_then(|entry| entry.get("score"))
                 .and_then(|score| score.as_f64().or_else(|| score.as_str().and_then(|s| s.parse().ok())))
         };
+        runtime.head = score_of("head");
+        runtime.incumbent = json.get("head").map(|head| text_of(head, "taskId")).filter(|id| !id.is_empty());
+        for candidate in json.get("candidates").and_then(|c| c.as_array()).into_iter().flatten() {
+            let number = |key: &str| candidate.get(key).and_then(|v| v.as_f64());
+            runtime.candidates.push(Candidate {
+                id: text_of(candidate, "id"),
+                parent: text_of(candidate, "parent"),
+                score: number("score"),
+                gain: number("gain"),
+                evaluation: text_of(candidate, "evaluation"),
+                promotion: text_of(candidate, "promotion"),
+                reason: text_of(candidate, "promotionReason"),
+                machine: text_of(candidate, "machine"),
+                agent: text_of(candidate, "agent"),
+                model: text_of(candidate, "model"),
+                replaced_by: text_of(candidate, "replacedBy"),
+            });
+        }
         runtime.dispatches = json.get("counters").and_then(|c| c.get("dispatches")).and_then(|v| v.as_u64());
         runtime.baseline = score_of("baseline");
         // The best verified score wins; a run with only an integration head reports that.
@@ -1203,6 +1242,9 @@ impl App {
         if task.status == "done" && !task.result.is_empty() {
             lines.push(self.field_line(running, "Result", vec![Span::styled(task.result.clone(), Style::default().fg(t.completed))], width));
         }
+        if let Some(candidate) = self.candidate_of(&task.id) {
+            lines.extend(self.candidate_rows(running, candidate, width));
+        }
         if !attempts.is_empty() {
             lines.extend(self.attempt_rows(running, task, width, now));
         }
@@ -1249,6 +1291,61 @@ impl App {
         lines
     }
 
+    fn candidate_of(&self, id: &str) -> Option<&Candidate> {
+        self.runtime.candidates.iter().find(|candidate| candidate.id == id)
+    }
+
+    // How a candidate stands: the incumbent, replaced, a valid result that was not selected, kept after a conflict, or
+    // waiting to be compared. None of these is a failure; failed attempts show in the attempt timeline instead.
+    fn promotion_label(&self, candidate: &Candidate) -> (String, Color) {
+        let t = self.theme;
+        let incumbent = self.runtime.incumbent.as_deref() == Some(candidate.id.as_str());
+        match candidate.promotion.as_str() {
+            "promoted" if incumbent => ("★ Incumbent".into(), t.completed),
+            "promoted" if !candidate.replaced_by.is_empty() => (format!("Promoted, replaced by {}", candidate.replaced_by), t.muted),
+            "promoted" => ("Promoted".into(), t.completed),
+            "not-selected" => ("Valid · not selected".into(), t.muted),
+            "conflict" => ("Kept · promotion conflict".into(), t.retrying),
+            "pending" => ("Valid · awaiting comparison".into(), t.running),
+            other => (other.to_string(), t.muted),
+        }
+    }
+
+    // The candidate section of an expanded experiment: promotion, score against its base and the incumbent, lineage and
+    // the worker that produced it.
+    fn candidate_rows(&self, running: bool, candidate: &Candidate, width: usize) -> Vec<Line<'static>> {
+        let t = self.theme;
+        let mut lines = vec![self.section(running, "CANDIDATE", width)];
+        let (label, color) = self.promotion_label(candidate);
+        let mut status = vec![Span::styled(label, Style::default().fg(color).add_modifier(Modifier::BOLD))];
+        if !candidate.evaluation.is_empty() && candidate.evaluation != "valid" {
+            status.push(Span::styled(format!("  evaluation {}", candidate.evaluation), Style::default().fg(t.failed)));
+        }
+        lines.push(self.detail(running, status, width));
+        if let Some(score) = candidate.score {
+            // Gains are signed so that positive is better, whichever way the metric goes.
+            let signed = |gain: f64| format!("{}{:.4}", if gain >= 0.0 { "+" } else { "−" }, gain.abs());
+            let shade = |gain: f64| if gain > 0.0 { t.completed } else if gain < 0.0 { t.failed } else { t.muted };
+            let mut spans = vec![Span::styled(format!("Score     {score}"), Style::default().fg(t.fg).add_modifier(Modifier::BOLD))];
+            if let Some(gain) = candidate.gain {
+                spans.push(Span::styled(format!("  {} vs base", signed(gain)), Style::default().fg(shade(gain))));
+            }
+            if let (Some(head), false) = (self.runtime.head, self.runtime.incumbent.as_deref() == Some(candidate.id.as_str())) {
+                let gain = if self.runtime.direction.as_deref() == Some("minimize") { head - score } else { score - head };
+                spans.push(Span::styled(format!("  {} vs incumbent", signed(gain)), Style::default().fg(shade(gain))));
+            }
+            lines.push(self.detail(running, spans, width));
+        }
+        let from = if candidate.parent.is_empty() { "integration branch".to_string() } else { candidate.parent.clone() };
+        let model = model_label(&candidate.agent, &candidate.model);
+        let worker = if model.is_empty() { candidate.machine.clone() } else { format!("{} · {model}", candidate.machine) };
+        lines.push(self.detail(running, vec![Span::styled(truncate(&format!("From {from} · {worker}"), width.saturating_sub(6)), Style::default().fg(t.muted))], width));
+        for piece in wrap(&candidate.reason, width.saturating_sub(6)).into_iter().filter(|piece| !piece.is_empty()) {
+            lines.push(self.detail(running, vec![Span::styled(piece, Style::default().fg(t.dim))], width));
+        }
+        lines
+    }
+
     // What a collapsed task still has to say: a result, why it waits, or how the last attempt ended.
     fn compact_lines(&self, index: usize, width: usize, now: u64) -> Vec<Line<'static>> {
         let t = self.theme;
@@ -1260,7 +1357,13 @@ impl App {
         match self.phase(index) {
             Phase::Done => {
                 let mut parts = Vec::new();
-                if !task.result.is_empty() {
+                if let Some(candidate) = self.candidate_of(&task.id) {
+                    let (label, _) = self.promotion_label(candidate);
+                    parts.push(match candidate.score {
+                        Some(score) => format!("{label} {score}"),
+                        None => label,
+                    });
+                } else if !task.result.is_empty() {
                     parts.push(format!("Result {}", task.result));
                 }
                 if let Some(attempt) = last {
@@ -2086,6 +2189,33 @@ mod tests {
                     self.selected_id = self.plan.tasks.first().map(|task| task.id.clone());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn candidates_show_promotion_apart_from_failure() {
+        let mut app = fixture();
+        let state = r#"{"objective": {"metric": "log_loss", "direction": "minimize"}, "head": {"taskId": "T1", "score": 0.2507},
+          "candidates": [
+            {"id": "T1", "score": 0.2507, "gain": 0.1147, "evaluation": "valid", "promotion": "promoted", "machine": "gx10", "agent": "pi-bolt", "model": "magpie/codex/gpt-6.2-sol"},
+            {"id": "T3", "parent": "T1", "score": 0.2948, "gain": 0.0706, "evaluation": "valid", "promotion": "not-selected",
+             "promotionReason": "0.2948 does not beat the incumbent 0.2507 (T1)", "machine": "t490-wsl", "agent": "claude"}]}"#;
+        app.runtime = parse_state(state, &app.plan.overview);
+        for task in app.plan.tasks.iter_mut().filter(|task| task.id == "T3") {
+            task.status = "done".into();
+        }
+        let text = rendered(&mut app, 100, 60);
+        let after = |id: &str| {
+            let at = text.lines().position(|line| line.contains(&format!(" {id} "))).expect("task row");
+            text.lines().nth(at + 1).unwrap_or("").to_string()
+        };
+        assert!(after("T1").contains("★ Incumbent 0.2507"), "{text}");
+        assert!(after("T3").contains("Valid · not selected 0.2948"), "{text}");
+        let index = app.plan.tasks.iter().position(|task| task.id == "T3").unwrap();
+        app.toggle(index);
+        let text = rendered(&mut app, 100, 60);
+        for expected in ["CANDIDATE", "+0.0706 vs base", "−0.0441 vs incumbent", "From T1 · t490-wsl", "does not beat the incumbent"] {
+            assert!(text.contains(expected), "{expected} missing:\n{text}");
         }
     }
 }

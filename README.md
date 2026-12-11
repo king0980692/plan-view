@@ -112,6 +112,7 @@ plan-view 只讀三個檔案，都是 pi-supervisor 的引擎寫的，都放在 
 
 - **`plan.md`**：任務清單（標題、狀態、依賴、驗收、描述），以及 `> …` 那幾行裡的分數和預算。
 - **`.pi-supervisor/state.json`**：`attempts`（每次嘗試的機器、agent、模型、思考強度、時限、開始與結束時間、離線時間、結果和原因）、`tasks` 的 `attemptsUsed`、`counters.dispatches`、`baseline` / `best` / `head` 的分數，以及 `objective.metric`。沒有這個檔案時，就不會有嘗試、分數和預算。
+- **候選**：`state.json` 的 `candidates` 是每個量到有效結果的實驗。展開實驗任務時會有 CANDIDATE 一段：晉升狀態（`★ Incumbent` 是目前主幹的結果；`Valid · not selected` 是有效但沒被選上；`Kept · promotion conflict` 是比主幹好但無法安全合併，候選保留；`Valid · awaiting comparison` 是還在等比較）、分數和它相對出發點與相對 incumbent 的差（正數代表比較好，不論指標方向）、從哪個候選或主幹出發、哪台機器和模型做的，以及為什麼沒晉升。收合時那一行也會先寫晉升狀態和分數。這些都不是失敗：失敗的嘗試只出現在 ATTEMPTS 時間軸。上方概況裡引擎寫的「候選（由好到差）」那行就是排名。
 - **`.pi-supervisor/journal.jsonl`**：只讀最後一行，畫最下面的 `Last event`。沒有這個檔案時那一行是空的。
 
 執行時間照引擎的算法算：`endedAt - startedAt` 再扣掉機器失聯的時間（`offlineMs`、`offlineSince`），所以和預算那行、引擎自己報的數字一致。時間戳記壞掉（沒有開始時間、開始時間在未來、結束早於開始）時顯示 `--`，不會自己編一個數字；真的超時就照實顯示 `125/120m` 並標 `! OVER BUDGET`，不會壓回去。
