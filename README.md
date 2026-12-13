@@ -92,12 +92,15 @@ plan-view ~/my-project/plan.md --supervisor my-project-supervisor   # 在另一�
 
 | 按鍵 | 作用 |
 |---|---|
+| 滑鼠拖曳 | 選取可見文字，放開左鍵複製，按 `Esc` 清除反白 |
 | 滑鼠左鍵點任務 | 展開或收合那個任務 |
 | 滑鼠滾輪 | 捲動任務清單 |
 | `↑` `↓`、`k` `j` | 選擇任務 |
 | `Enter`、空白鍵 | 展開或收合選取的任務 |
 | `g` | 跳到執行中的任務（有多個時每次跳下一個） |
 | `a` / `c` | 全部展開 / 全部收合 |
+| `s` | 開啟「調研／來源」，從選取任務與計畫規格回查引用 |
+| `Enter`（選取 `survey`） | 進入調研報告。空白鍵仍可展開任務 |
 | `?` | 顯示按鍵說明 |
 | `e` | 用編輯器修改 `plan.md`，游標會停在選取的任務 |
 | `b` | 問 Supervisor 一個問題 |
@@ -113,7 +116,7 @@ plan-view 只讀三個檔案，都是 pi-supervisor 的引擎寫的，都放在 
 - **`plan.md`**：任務清單（標題、狀態、依賴、驗收、描述），以及 `> …` 那幾行裡的分數和預算。
 - **`.pi-supervisor/state.json`**：`attempts`（每次嘗試的機器、agent、模型、思考強度、時限、開始與結束時間、離線時間、結果和原因）、`tasks` 的 `attemptsUsed`、`counters.dispatches`、`baseline` / `best` / `head` 的分數，以及 `objective.metric`。沒有這個檔案時，就不會有嘗試、分數和預算。
 - **候選**：`state.json` 的 `candidates` 是每個量到有效結果的實驗。展開實驗任務時會有 CANDIDATE 一段：晉升狀態（`★ Incumbent` 是目前主幹的結果；`Valid · not selected` 是有效但沒被選上；`Kept · promotion conflict` 是比主幹好但無法安全合併，候選保留；`Valid · awaiting comparison` 是還在等比較）、分數和它相對出發點與相對 incumbent 的差（正數代表比較好，不論指標方向）、從哪個候選或主幹出發、哪台機器和模型做的，以及為什麼沒晉升。收合時那一行也會先寫晉升狀態和分數。這些都不是失敗：失敗的嘗試只出現在 ATTEMPTS 時間軸。上方概況裡引擎寫的「候選（由好到差）」那行就是排名。
-- **`.pi-supervisor/journal.jsonl`**：只讀最後一行，畫最下面的 `Last event`。沒有這個檔案時那一行是空的。
+- **`.pi-supervisor/journal.jsonl`** 提供 `Last event` 和每次主幹更新的分數。完成任務的摘要會顯示 `Integration 0.314557 → 0.301296`，取同一評分協定下晉升前後的主幹分數。未晉升的候選若有出發分數，會顯示 `Base 0.373954 → 0.335751`。
 
 執行時間照引擎的算法算：`endedAt - startedAt` 再扣掉機器失聯的時間（`offlineMs`、`offlineSince`），所以和預算那行、引擎自己報的數字一致。時間戳記壞掉（沒有開始時間、開始時間在未來、結束早於開始）時顯示 `--`，不會自己編一個數字；真的超時就照實顯示 `125/120m` 並標 `! OVER BUDGET`，不會壓回去。
 
@@ -153,6 +156,16 @@ plan.md 的格式由引擎的 `renderPlan` 決定（`goal-driven-agent/src/plan.
 - `[x] stage…`、`[ ] stage…` 這些 checklist 行**不採用**：stage 由 plan-view 照依賴深度自己分（和引擎的 `stagesOf` 一樣），所以 stage 的完成數不會和任務狀態打架。`> …` 的行則用來取分數、Worker 時間預算，其餘（例如回歸、未合併的實驗）用暗色顯示在上方。
 - `## 任務`（或 `## Tasks`）底下的每個 `### <ID> — <標題>` 就是一個任務。
 - 其他段落，例如目標、規格、指標，plan-view 不會顯示。
+
+計畫與調研畫面的文字可用滑鼠拖曳選取，放開左鍵會複製選取範圍，包含選取的換行。剪貼簿內容透過 OSC 52 傳送。本機 macOS 的 Herdr 另使用 `pbcopy` 寫入剪貼簿。使用 tmux 時，請確認 `set-clipboard` 設為 `on`。
+
+## 審查調研與引用（`s`）
+
+按 `s` 看選取任務與計畫 `## 規格` 中可連結的 finding ID。選取 `survey` 按 Enter 可直接看報告。`1` / `2` / `3` 閱讀 Evidence、Verification、Comparison，`0` 看排版後的全文，`4` 回到計畫引用，`r` 看唯讀 Markdown 原文。`↑↓`、`j/k` 在標題、段落、清單項目、表格資料列和來源之間移動，`PgUp/PgDn` 或滾輪捲動長內容。Enter 跳到選取的 finding，`f` 可直接輸入 ID。`l` 列出選取項目或 finding 的來源連結。點擊有底線的連結，或選取後按 Enter，用預設瀏覽器開啟。也可拖曳網址後放開左鍵複製，Esc 返回上一頁。
+
+審查頁顯示 `未產出`、`已合併可審查` 或 `無法讀取`。報告取自 `plan.md` 同一個 checkout 的 `refs/heads/psv/integration:research/survey.md`，畫面顯示 commit。每次開啟重新讀取版本。來源開啟只接受 HTTP(S)，透過 macOS 的 `open` 或 Linux 的 `xdg-open` 交給預設瀏覽器。GitHub permalink 保留原有行號 fragment。
+
+Supervisor 可以繼續使用 Markdown。在 Evidence、Verification 或 Comparison 內使用唯一且穩定的 ID（例如 `### F-01 — 題名`，或表格的首欄 `F-01`），並在計畫規格、採納決策和任務說明引用同一個 ID。finding 可用 `Source`（索引、刊名或檔案）、`URL` / `DOI` / `arXiv`、`Accessed`、`Location`、`Evidence type` 標出各欄，也支援常見中文欄名。證據類型由報告填入，例如全文、僅摘要、僅書目、瀏覽操作、固定 commit 程式碼或未查證。舊報告仍可從原文分頁讀取。欄位沒有提供時會明示，所有查證程度以報告自述為準。
 
 ## 編輯 plan.md（`e`）
 
@@ -205,7 +218,7 @@ cargo build --release && ./target/release/plan-view /path/to/plan.md
 |---|---|
 | 解析 plan.md | `parse_plan` |
 | 讀 state.json | `parse_state`（測試用 `fixture` 的 JSON） |
-| 讀 journal 最後一件事 | `last_event` |
+| 讀取最後事件和主幹分數紀錄 | `read_journal` |
 | stage 分組（照依賴深度） | `stages_of` |
 | 任務狀態（完成／執行中／重試／失敗／待辦／等依賴） | `App::phase`、`Phase` |
 | 時間與預算 | `elapsed_minutes`、`time_text` |

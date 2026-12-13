@@ -15,6 +15,9 @@
 //!
 //! usage: plan-view <plan.md> [--supervisor <hc terminal>]
 
+mod clipboard;
+mod survey;
+
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -74,6 +77,7 @@ struct Attempt {
 struct Plan {
     // "> ..." lines: where the project stands (baseline, scores, budgets), written by the engine.
     overview: Vec<String>,
+    spec: String,
     tasks: Vec<Task>,
 }
 
@@ -84,6 +88,7 @@ struct Candidate {
     id: String,
     parent: String,
     score: Option<f64>,
+    base_score: Option<f64>,
     gain: Option<f64>,
     evaluation: String,
     promotion: String,
@@ -101,6 +106,7 @@ struct Runtime {
     // The task whose result the integration branch holds, and its score.
     incumbent: Option<String>,
     head: Option<f64>,
+    head_changes: HashMap<String, (Option<f64>, f64)>,
     attempts: Vec<(String, Attempt)>,
     task_attempts: HashMap<String, u64>,
     dispatches: Option<u64>,
@@ -119,6 +125,7 @@ fn field_key(name: &str) -> Option<&'static str> {
         "難度" | "tier" => "tier",
         "類型" | "kind" => "kind",
         "結果" | "result" => "result",
+        "基於" | "from" => "from",
         "需合併" | "dependsMerged" => "merged",
         "依賴" | "depends" => "depends",
         "需要" | "needs" => "needs",
@@ -140,6 +147,8 @@ fn status_key(value: &str) -> &'static str {
 
 fn parse_plan(text: &str) -> Plan {
     let mut overview = Vec::new();
+    let mut spec = String::new();
+    let mut in_spec = false;
     let mut tasks: Vec<Task> = Vec::new();
     let mut in_tasks = false;
     let mut in_fields = false;
@@ -147,7 +156,7 @@ fn parse_plan(text: &str) -> Plan {
     for line in text.lines() {
         // The engine's "[x] stage-N: ..." checklist is skipped: stages are derived from dependencies instead, so their
         // counts always agree with the task rows (the checklist counts only completed tasks of the last write).
-        if !in_tasks && line.starts_with("> ") {
+        if !in_tasks && !in_spec && line.starts_with("> ") {
             overview.push(line.trim_start_matches("> ").trim().to_string());
             continue;
         }
@@ -159,7 +168,12 @@ fn parse_plan(text: &str) -> Plan {
                 tasks.push(task);
             }
             in_tasks = matches!(heading.trim(), "任務" | "Tasks");
+            in_spec = matches!(heading.trim(), "規格" | "Spec");
             continue;
+        }
+        if in_spec {
+            spec.push_str(line);
+            spec.push('\n');
         }
         if !in_tasks {
             continue;
@@ -189,6 +203,7 @@ fn parse_plan(text: &str) -> Plan {
                             "tier" => task.tier = value,
                             "kind" => task.kind = value,
                             "result" => task.result = value,
+                            "from" => {} // Candidate lineage; stage edges come from the dependency fields.
                             "merged" => task.merged = value,
                             "depends" => task.depends = value,
                             "needs" => task.needs = value,
@@ -216,7 +231,7 @@ fn parse_plan(text: &str) -> Plan {
             task.tier = "medium".into();
         }
     }
-    Plan { overview, tasks }
+    Plan { overview, spec, tasks }
 }
 
 // One task's dependencies, as written: "T1, T2" or "T1、T2".
@@ -331,6 +346,7 @@ fn parse_state(text: &str, overview: &[String]) -> Runtime {
                 id: text_of(candidate, "id"),
                 parent: text_of(candidate, "parent"),
                 score: number("score"),
+                base_score: number("baseScore"),
                 gain: number("gain"),
                 evaluation: text_of(candidate, "evaluation"),
                 promotion: text_of(candidate, "promotion"),
@@ -340,6 +356,11 @@ fn parse_state(text: &str, overview: &[String]) -> Runtime {
                 model: text_of(candidate, "model"),
                 replaced_by: text_of(candidate, "replacedBy"),
             });
+        }
+        if runtime.candidates.is_empty() {
+            // Older engines stored integrated scores in the order they were applied.
+            let scores = json["scores"].as_array().into_iter().flatten();
+            runtime.head_changes = score_changes(scores.filter(|entry| entry["integrated"].as_bool() == Some(true)));
         }
         runtime.dispatches = json.get("counters").and_then(|c| c.get("dispatches")).and_then(|v| v.as_u64());
         runtime.baseline = score_of("baseline");
@@ -398,12 +419,40 @@ fn parse_state(text: &str, overview: &[String]) -> Runtime {
     runtime
 }
 
-// The last thing the engine recorded, from .pi-supervisor/journal.jsonl: a summary line, not worker output.
-fn last_event(path: &Path) -> Option<String> {
-    // shortcut: the whole journal is read every refresh; a run with a journal in the tens of MBs would want a tail read.
+fn score_changes<'a>(entries: impl Iterator<Item = &'a serde_json::Value>) -> HashMap<String, (Option<f64>, f64)> {
+    let mut previous = None;
+    let mut changes = HashMap::new();
+    for entry in entries {
+        let protocol = entry["protocol"].as_str();
+        if let (Some(task), Some(score)) = (entry["taskId"].as_str(), entry["score"].as_f64()) {
+            let from = previous.filter(|(old, _)| protocol.is_some() && *old == protocol).map(|(_, score)| score);
+            changes.insert(task.to_owned(), (from, score));
+            previous = Some((protocol, score));
+        } else {
+            previous = None;
+        }
+    }
+    changes
+}
+
+fn read_journal(path: &Path, runtime: &mut Runtime) -> Option<String> {
+    // shortcut: read the journal on refresh, cache the parsed history if journals grow large.
     let text = std::fs::read_to_string(path).ok()?;
-    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+    let entries = text.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+    let mut heads = Vec::new();
+    let mut latest = None;
+    for entry in entries {
+        // Promotion can happen after scoring and out of evaluation order.
+        if entry["type"] == "head" {
+            heads.push(entry.clone());
+        }
+        latest = Some(entry);
+    }
+    runtime.head_changes.extend(score_changes(heads.iter()));
+    latest.as_ref().map(event_summary)
+}
+
+fn event_summary(entry: &serde_json::Value) -> String {
     let text_of = |key: &str| entry.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let number = entry.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
     let task = text_of("taskId");
@@ -411,7 +460,7 @@ fn last_event(path: &Path) -> Option<String> {
     let first_line = |text: String| truncate(text.lines().next().unwrap_or("").trim(), 90);
     let at = || if task.is_empty() { String::new() } else { format!("{task} ") };
     let number_at = || if number == 0 { at() } else { format!("{}attempt {number} ", at()) };
-    Some(match text_of("type").as_str() {
+    match text_of("type").as_str() {
         "dispatched" => format!("{}dispatched to {machine}", number_at()),
         "settled" => {
             let outcome = text_of("outcome");
@@ -438,7 +487,7 @@ fn last_event(path: &Path) -> Option<String> {
         "resumed" => "run resumed".into(),
         "alert" => first_line(text_of("message")),
         other => format!("{}{other}", at()),
-    })
+    }
 }
 
 fn now_ms() -> u64 {
@@ -713,6 +762,7 @@ struct App {
     // For each drawn line of the task list, the task it belongs to.
     owners: Vec<Option<usize>>,
     list_area: Rect,
+    survey: Option<survey::Review>,
     loaded: Instant,
     missing: bool,
     last_event: Option<String>,
@@ -732,13 +782,15 @@ struct App {
 
 const NUDGE: &str = "I edited plan.md by hand. Call plan_read to take in the new plan, then carry on from it: dispatch ready tasks and collect running workers.";
 
-const KEYS: &str = "↑↓/jk 選擇 · Enter 展開 · g 執行中的任務 · a/c 全展開/收合 · e 編輯 plan.md · b 問 Supervisor · ? 說明 · q 離開";
+const KEYS: &str = "s 調研／來源 · 拖曳放開複製 · ↑↓/jk 選擇 · Enter 展開 · g 執行中的任務 · a/c 全展開/收合 · e 編輯 plan.md · b 問 Supervisor · ? 說明 · q 離開";
 
 const HELP: &[&str] = &[
     "任務",
     "  ↑ ↓ / k j     選擇        Enter/空白    展開或收合        g   跳到執行中的任務",
     "  a / c         全部展開 / 全部收合",
     "其他",
+    "  s  調研／來源               survey 任務按 Enter 開啟報告",
+    "  滑鼠拖曳放開即可複製       Esc 清除選取反白",
     "  e  編輯 plan.md              b  問 Supervisor 一個問題（不中斷執行）",
     "  PgUp/PgDn 捲動問答   x 清除問答   Esc 收起問答   q 離開",
     "符號：✓ 完成  ▶ 執行中  ↻ 重試  ✕ 失敗  ○ 待辦  ⊘ 等依賴",
@@ -794,6 +846,7 @@ impl App {
             follow: false,
             owners: Vec::new(),
             list_area: Rect::default(),
+            survey: None,
             loaded: Instant::now(),
             missing: true,
             last_event: None,
@@ -818,7 +871,7 @@ impl App {
         }
         let state = std::fs::read_to_string(&self.state_path).unwrap_or_default();
         self.runtime = parse_state(&state, &self.plan.overview);
-        self.last_event = last_event(&self.journal_path);
+        self.last_event = read_journal(&self.journal_path, &mut self.runtime);
         // Keep the selection on the same task, by ID.
         if let Some(id) = &self.selected_id {
             if !self.plan.tasks.iter().any(|task| &task.id == id) {
@@ -831,7 +884,17 @@ impl App {
     }
 
     fn repo(&self) -> PathBuf {
-        self.plan_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+        self.plan_path.parent().filter(|path| !path.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn review_survey(&mut self, from_task: bool) {
+        let mut context = Vec::new();
+        if let Some(task) = self.selected().map(|index| &self.plan.tasks[index]) {
+            context.push(format!("任務 {} · {}\n{}\n{}", task.id, task.title, task.description, task.note));
+        }
+        let spec = self.plan.spec.trim();
+        context.push(format!("計畫規格與採納\n{}", if spec.is_empty() { "未提供" } else { spec }));
+        self.survey = Some(survey::Review::open(&self.repo(), context, from_task));
     }
 
     fn plan_name(&self) -> String {
@@ -1239,8 +1302,13 @@ impl App {
             }
             lines.push(self.detail(running, time_spans, width));
         }
-        if task.status == "done" && !task.result.is_empty() {
-            lines.push(self.field_line(running, "Result", vec![Span::styled(task.result.clone(), Style::default().fg(t.completed))], width));
+        if task.status == "done" {
+            if let Some(score) = self.task_score(&task.id) {
+                lines.push(self.detail(running, vec![Span::styled(score, Style::default().fg(t.fg))], width));
+            }
+            if !task.result.is_empty() {
+                lines.push(self.field_line(running, "Result", vec![Span::styled(task.result.clone(), Style::default().fg(t.completed))], width));
+            }
         }
         if let Some(candidate) = self.candidate_of(&task.id) {
             lines.extend(self.candidate_rows(running, candidate, width));
@@ -1293,6 +1361,21 @@ impl App {
 
     fn candidate_of(&self, id: &str) -> Option<&Candidate> {
         self.runtime.candidates.iter().find(|candidate| candidate.id == id)
+    }
+
+    fn task_score(&self, id: &str) -> Option<String> {
+        if let Some(&(from, to)) = self.runtime.head_changes.get(id) {
+            return Some(match from {
+                Some(from) => format!("Integration {from} → {to}"),
+                None => format!("Integration {to}"),
+            });
+        }
+        let candidate = self.candidate_of(id)?;
+        let score = candidate.score?;
+        Some(match candidate.base_score {
+            Some(base) => format!("Base {base} → {score}"),
+            None => format!("Score {score}"),
+        })
     }
 
     // How a candidate stands: the incumbent, replaced, a valid result that was not selected, kept after a conflict, or
@@ -1357,13 +1440,15 @@ impl App {
         match self.phase(index) {
             Phase::Done => {
                 let mut parts = Vec::new();
+                let score = self.task_score(&task.id);
+                let has_score = score.is_some();
+                parts.extend(score);
                 if let Some(candidate) = self.candidate_of(&task.id) {
                     let (label, _) = self.promotion_label(candidate);
-                    parts.push(match candidate.score {
-                        Some(score) => format!("{label} {score}"),
-                        None => label,
-                    });
-                } else if !task.result.is_empty() {
+                    if !label.is_empty() {
+                        parts.push(label);
+                    }
+                } else if !has_score && !task.result.is_empty() {
                     parts.push(format!("Result {}", task.result));
                 }
                 if let Some(attempt) = last {
@@ -1482,8 +1567,21 @@ impl App {
         lines
     }
 
+    fn copy_selection(&mut self, selection: &clipboard::Selection) {
+        let message = clipboard::copy_message(selection.text().as_deref());
+        if let Some(review) = &mut self.survey {
+            review.say(message);
+        } else {
+            self.say(message, self.theme.focus_accent);
+        }
+    }
+
     fn draw(&mut self, frame: &mut ratatui::Frame) {
-        self.draw_at(frame, now_ms());
+        if let Some(review) = &mut self.survey {
+            review.draw(frame, self.theme.focus_accent);
+        } else {
+            self.draw_at(frame, now_ms());
+        }
     }
 
     fn draw_at(&mut self, frame: &mut ratatui::Frame, now: u64) {
@@ -1702,10 +1800,39 @@ fn main() -> io::Result<()> {
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
+    let mut selection = clipboard::Selection::default();
     loop {
-        terminal.draw(|frame| app.draw(frame))?;
+        terminal.draw(|frame| {
+            app.draw(frame);
+            selection.draw(frame);
+        })?;
         if event::poll(Duration::from_millis(250))? {
-            match event::read()? {
+            let input = match event::read()? {
+                Event::Mouse(mouse) => match selection.mouse(mouse) {
+                    clipboard::MouseAction::Forward(mouse) => Event::Mouse(mouse),
+                    clipboard::MouseAction::Pending => continue,
+                    clipboard::MouseAction::CopySelection => {
+                        app.copy_selection(&selection);
+                        continue;
+                    }
+                },
+                Event::Key(key) if selection.active() && key.kind == KeyEventKind::Press => {
+                    selection.clear();
+                    if key.code == KeyCode::Esc { continue; }
+                    Event::Key(key)
+                }
+                input => input,
+            };
+            if let Some(review) = &mut app.survey {
+                if matches!(&input, Event::Key(key) if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)) {
+                    return Ok(());
+                }
+                if !review.handle(input, terminal.size()?.width as usize) {
+                    app.survey = None;
+                }
+                continue;
+            }
+            match input {
                 // Typing a side question: every key goes to it.
                 Event::Key(key) if key.kind == KeyEventKind::Press && app.asking.is_some() => match key.code {
                     KeyCode::Esc => app.asking = None,
@@ -1758,9 +1885,14 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
                             app.follow = true;
                         }
                     }
+                    KeyCode::Char('s') => app.review_survey(true),
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         if let Some(index) = app.selected() {
-                            app.toggle(index);
+                            if key.code == KeyCode::Enter && app.plan.tasks[index].id == "survey" {
+                                app.review_survey(false);
+                            } else {
+                                app.toggle(index);
+                            }
                         }
                     }
                     KeyCode::Char('g') => app.jump_to_active(),
@@ -1925,6 +2057,52 @@ mod tests {
         assert_eq!(stages[0], vec![0]);
         assert_eq!(stages[1], vec![1, 2]);
         assert_eq!(stages[2], vec![3]);
+    }
+
+    #[test]
+    fn stages_keep_declared_dependencies_after_bilingual_from_fields() {
+        let plan = parse_plan("\
+## 任務
+### survey — 調研
+- 狀態: 完成
+
+### baseline — 建立基線
+- 狀態: 完成
+- 依賴: survey
+
+### exp-char-word — 字元與詞彙
+- 狀態: 完成
+- 依賴: baseline
+
+### exp-stack — 比較堆疊
+- 狀態: 執行中
+- 類型: experiment
+- 基於: exp-char-word
+- 依賴: exp-char-word
+- 難度: medium
+- 驗收: `python verify_stack.py`
+
+第一個後續實驗。
+
+### exp-calibrate — 校正
+- status: running
+- kind: experiment
+- from: exp-char-word
+- dependsMerged: exp-char-word
+- tier: medium
+- verify: `python verify_calibrate.py`
+
+### lineage-only — 只標明來源
+- from: exp-char-word
+- verify: `python verify_lineage.py`
+");
+        assert_eq!(plan.tasks[3].depends, "exp-char-word");
+        assert_eq!(plan.tasks[3].verify, "python verify_stack.py");
+        assert_eq!(plan.tasks[3].description, "第一個後續實驗。");
+        assert_eq!(plan.tasks[4].merged, "exp-char-word");
+        assert_eq!(plan.tasks[4].verify, "python verify_calibrate.py");
+        assert_eq!(plan.tasks[5].verify, "python verify_lineage.py");
+        assert_eq!(stages_of(&plan.tasks), vec![vec![0, 5], vec![1], vec![2], vec![3, 4]]);
     }
 
     #[test]
@@ -2170,13 +2348,47 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("journal.jsonl");
         std::fs::write(&path, format!("{}\n{}\n", serde_json::json!({"type": "resumed"}), entry)).unwrap();
-        assert_eq!(last_event(&path).unwrap(), "T2 attempt 1 failed on leon: 2 tests failing");
+        let mut runtime = Runtime::default();
+        assert_eq!(read_journal(&path, &mut runtime).unwrap(), "T2 attempt 1 failed on leon: 2 tests failing");
         let mut entry = entry;
         entry.as_object_mut().unwrap().remove("machine");
         std::fs::write(&path, format!("{entry}\n")).unwrap();
-        assert_eq!(last_event(&path).unwrap(), "T2 attempt 1 failed: 2 tests failing");
+        assert_eq!(read_journal(&path, &mut runtime).unwrap(), "T2 attempt 1 failed: 2 tests failing");
         let unknown = dir.join("missing.jsonl");
-        assert_eq!(last_event(&unknown), None);
+        assert_eq!(read_journal(&unknown, &mut runtime), None);
+    }
+
+    #[test]
+    fn journal_scores_follow_promotion_order_and_protocol() {
+        let mut app = fixture();
+        let dir = std::env::temp_dir().join("plan-view-event-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scores.jsonl");
+        std::fs::write(&path, r#"
+{"type":"head","taskId":"baseline","score":0.81,"protocol":"v1"}
+{"type":"scored","taskId":"T1","score":0.86,"protocol":"v1","integrated":false}
+{"type":"head","taskId":"other","score":0.84,"protocol":"v1"}
+{"type":"head","taskId":"T1","score":0.86,"protocol":"v1"}
+{"type":"head","taskId":"new-protocol","score":0.72,"protocol":"v2"}
+"#).unwrap();
+        read_journal(&path, &mut app.runtime);
+        assert_eq!(app.task_score("baseline").as_deref(), Some("Integration 0.81"));
+        assert_eq!(app.task_score("new-protocol").as_deref(), Some("Integration 0.72"));
+        let expected = "Integration 0.84 → 0.86";
+        assert!(rendered(&mut app, 60, 40).contains(expected));
+        app.toggle(0);
+        assert!(rendered(&mut app, 60, 40).contains(expected));
+    }
+
+    #[test]
+    fn legacy_scores_skip_unmerged_candidates() {
+        let runtime = parse_state(r#"{"scores":[
+            {"taskId":"baseline","score":0.812,"integrated":true,"protocol":"v1"},
+            {"taskId":"candidate","score":0.8,"integrated":false,"protocol":"v1"},
+            {"taskId":"T1","score":0.834,"integrated":true,"protocol":"v1"}
+        ]}"#, &[]);
+        assert_eq!(runtime.head_changes.get("T1"), Some(&(Some(0.812), 0.834)));
+        assert!(!runtime.head_changes.contains_key("candidate"));
     }
 
     impl App {
@@ -2198,7 +2410,7 @@ mod tests {
         let state = r#"{"objective": {"metric": "log_loss", "direction": "minimize"}, "head": {"taskId": "T1", "score": 0.2507},
           "candidates": [
             {"id": "T1", "score": 0.2507, "gain": 0.1147, "evaluation": "valid", "promotion": "promoted", "machine": "gx10", "agent": "pi-bolt", "model": "magpie/codex/gpt-6.2-sol"},
-            {"id": "T3", "parent": "T1", "score": 0.2948, "gain": 0.0706, "evaluation": "valid", "promotion": "not-selected",
+            {"id": "T3", "parent": "T1", "score": 0.2948, "baseScore": 0.3654, "gain": 0.0706, "evaluation": "valid", "promotion": "not-selected",
              "promotionReason": "0.2948 does not beat the incumbent 0.2507 (T1)", "machine": "t490-wsl", "agent": "claude"}]}"#;
         app.runtime = parse_state(state, &app.plan.overview);
         for task in app.plan.tasks.iter_mut().filter(|task| task.id == "T3") {
@@ -2209,8 +2421,8 @@ mod tests {
             let at = text.lines().position(|line| line.contains(&format!(" {id} "))).expect("task row");
             text.lines().nth(at + 1).unwrap_or("").to_string()
         };
-        assert!(after("T1").contains("★ Incumbent 0.2507"), "{text}");
-        assert!(after("T3").contains("Valid · not selected 0.2948"), "{text}");
+        assert!(after("T1").contains("Score 0.2507 · ★ Incumbent"), "{text}");
+        assert!(after("T3").contains("Base 0.3654 → 0.2948 · Valid · not selected"), "{text}");
         let index = app.plan.tasks.iter().position(|task| task.id == "T3").unwrap();
         app.toggle(index);
         let text = rendered(&mut app, 100, 60);
